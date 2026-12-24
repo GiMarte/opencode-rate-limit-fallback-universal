@@ -1,0 +1,55 @@
+{
+  "name": "@azumag/opencode-rate-limit-fallback",
+  "version": "2.1.0-universal.1",
+  "description": "OpenCode plugin that automatically switches to fallback models when rate limited",
+  "main": "dist/v2.js",
+  "types": "dist/v2.d.ts",
+  "exports": {
+    ".": {
+      "import": "./dist/v2.js",
+      "types": "./dist/v2.d.ts"
+    }
+  },
+  "type": "module",
+  "keywords": [
+    "opencode",
+    "plugin",
+    "rate-limit",
+    "fallback",
+    "ai"
+  ],
+  "author": "azumag",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/azumag/opencode-rate-limit-fallback.git"
+  },
+  "bugs": {
+    "url": "https://github.com/azumag/opencode-rate-limit-fallback/issues"
+  },
+  "homepage": "https://github.com/azumag/opencode-rate-limit-fallback#readme",
+  "scripts": {
+    "build": "tsc",
+    "typecheck": "tsc --noEmit && tsc -p tsconfig.type-tests.json",
+    "clean": "rm -rf dist",
+    "prepublishOnly": "npm run clean && npm run build",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "test:coverage": "vitest run --coverage"
+  },
+  "files": [
+    "dist/**/*.js",
+    "dist/**/*.d.ts",
+    "README.md",
+    "LICENSE"
+  ],
+  "devDependencies": {
+    "@opencode-ai/plugin": "1.18.16",
+    "@opencode-ai/sdk": "1.18.16",
+    "@types/node": "^25.2.2",
+    "@vitest/coverage-v8": "^4.1.10",
+    "typescript": "^5.3.0",
+    "vitest": "^4.1.10"
+  },
+  "dependencies": {}
+}
