@@ -9,6 +9,8 @@ import type { TextPartInput, FilePartInput } from "@opencode-ai/sdk";
 export interface FallbackModel {
     providerID: string;
     modelID: string;
+    /** OpenCode v2 catalog variant (optional). Omit for provider default. */
+    variant?: string;
 }
 /**
  * Fallback mode when all models are exhausted:

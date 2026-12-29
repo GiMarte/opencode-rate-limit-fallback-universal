@@ -33,12 +33,18 @@ function exponentialDelay(baseDelayMs, failureCount) {
     const exponent = Math.min(Math.max(0, failureCount - 1), 52);
     return Math.min(Math.max(MAX_BACKOFF_MS, baseDelayMs), baseDelayMs * 2 ** exponent);
 }
+function sameIdentity(a, b) {
+    return a != null && b != null && a.providerID === b.providerID && a.id === b.id;
+}
+// Use identity for chain traversal and exact variant for manual-override detection.
 function sameModel(a, b) {
-    return a !== undefined && b !== undefined && a.providerID === b.providerID && a.id === b.id
-        && (a.variant ?? "default") === (b.variant ?? "default");
+    return sameIdentity(a, b) && (a.variant ?? "default") === (b.variant ?? "default");
 }
 function toModelRef(model) {
-    return { providerID: model.providerID, id: model.modelID };
+    const ref = { providerID: model.providerID, id: model.modelID };
+    if (typeof model.variant === "string" && model.variant.trim() && model.variant !== "default")
+        ref.variant = model.variant.trim();
+    return ref;
 }
 /**
  * The models a session walks through on consecutive failures: its own model,
@@ -52,14 +58,18 @@ function chainFor(model, fallbacks, otherModels) {
     if (otherModels === "fallback") {
         const chain = [model];
         for (const candidate of fallbacks) {
-            if (!chain.some(m => m.providerID === candidate.providerID && m.id === candidate.id)) chain.push(candidate);
+            if (!chain.some(m => sameIdentity(m, candidate))) chain.push(candidate);
         }
         return chain;
     }
-    const index = fallbacks.findIndex((candidate) => sameModel(candidate, model));
+    const index = fallbacks.findIndex((candidate) => sameIdentity(candidate, model));
     if (index < 0)
         return [model];
-    return [model, ...fallbacks.slice(index + 1).filter((candidate) => !sameModel(candidate, model))];
+    const chain = [model];
+    for (const candidate of fallbacks.slice(index + 1)) {
+        if (!chain.some(m => sameIdentity(m, candidate))) chain.push(candidate);
+    }
+    return chain;
 }
 export default {
     id: "opencode-rate-limit-fallback",
@@ -78,7 +88,7 @@ export default {
             .map(toModelRef);
         if (mode !== "wait" && fallbacks.length === 0 && otherModels !== "wait")
             return;
-        const handles = (model) => mode === "wait" || otherModels === "wait" || (otherModels === "fallback" && model !== undefined && fallbacks.length > 0) || fallbacks.some((candidate) => sameModel(candidate, model));
+        const handles = (model) => mode === "wait" || otherModels === "wait" || (otherModels === "fallback" && model !== undefined && fallbacks.length > 0) || fallbacks.some((candidate) => sameIdentity(candidate, model));
         const cooldownMs = effectiveCooldown(config.cooldownMs);
         const resumeTimers = new Map();
         const streaks = new Map();
@@ -134,7 +144,7 @@ export default {
         // next try and say when it is due.
         const decide = async (sessionID, failed) => {
             let streak = streaks.get(sessionID);
-            let position = streak?.chain.findIndex((model) => sameModel(model, failed)) ?? -1;
+            let position = streak?.chain.findIndex((model) => sameIdentity(model, failed)) ?? -1;
             if (!streak || (failed !== undefined && position < 0)) {
                 // First failure, or the model was changed by someone else mid-streak:
                 // start over from the model that just failed.
@@ -142,10 +152,12 @@ export default {
                 streaks.set(sessionID, streak);
                 position = 0;
             }
-            let next = streak.chain[position + 1];
+            let next;
             let delay = SWITCH_DELAY_MS;
-            if (next !== undefined && !(await switchModel(sessionID, next)))
-                next = undefined;
+            // Do not get stuck on an unavailable model or outdated variant.
+            for (const candidate of streak.chain.slice(position + 1)) {
+                if (await switchModel(sessionID, candidate)) { next = candidate; break; }
+            }
             if (next === undefined) {
                 // Every model in the chain failed on this pass (or switching is not possible).
                 if (mode === "stop" && streak.chain.length > 1)
@@ -153,13 +165,16 @@ export default {
                 streak.passes += 1;
                 delay = exponentialDelay(cooldownMs, streak.passes);
                 const first = streak.chain[0];
-                if (mode !== "retry-last" && first !== undefined && !sameModel(first, failed)) {
+                if (mode !== "retry-last" && first !== undefined && !sameIdentity(first, failed)) {
                     if (await switchModel(sessionID, first))
                         next = first;
                 }
             }
-            if (next !== undefined)
-                streak.selected = next;
+            if (next !== undefined) {
+                // Capture the server's resolved variant (including its default).
+                const actual = await currentModel(sessionID);
+                streak.selected = sameIdentity(actual, next) ? actual : next;
+            }
             return { retry: true, delay };
         };
         const promptRegistration = await context.session.hook("prompt", async (event) => {

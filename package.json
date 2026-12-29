@@ -1,6 +1,6 @@
 {
   "name": "@azumag/opencode-rate-limit-fallback",
-  "version": "2.1.0-universal.1",
+  "version": "2.1.0-universal.2",
   "description": "OpenCode plugin that automatically switches to fallback models when rate limited",
   "main": "dist/v2.js",
   "types": "dist/v2.d.ts",
@@ -33,5 +33,6 @@
     "dist/**/*.d.ts",
     "README.md",
     "LICENSE"
-  ]
+  ],
+  "dependencies": {}
 }
