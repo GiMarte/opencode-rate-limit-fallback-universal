@@ -273,6 +273,7 @@ export interface ReloadMetrics {
  * Plugin configuration
  */
 export interface PluginConfig {
+    accountRotation?: { enabled: boolean; cooldownMs?: number; integrations: Record<string, string[]> };
     fallbackModels: FallbackModel[];
     cooldownMs: number;
     enabled: boolean;

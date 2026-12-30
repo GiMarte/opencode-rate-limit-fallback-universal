@@ -26,6 +26,109 @@ function isRetryableError(value) {
     const text = `${error.type ?? ""} ${error.message ?? ""}`;
     return RETRYABLE_ERROR_PATTERNS.some((pattern) => pattern.test(text));
 }
+
+// Credential activation is integration-wide, never session-local.
+// Share cooldowns and serialize activation between plugin instances in this runtime.
+const accountCooldowns = new Map();
+let rotationInProgress = false;
+function isQuotaError(error) {
+    if (!error || typeof error !== "object") return false;
+    const status = Number(error.status ?? error.statusCode);
+    if ([401, 403, 400, 404].includes(status)) return false;
+    if (status === 429) return true;
+    return /\b429\b|rate[\s_-]*limit|too many requests|quota|usage[\s_-]*limit|resource[\s_-]*exhausted|insufficient[\s_-]*quota/i
+        .test(`${error.type ?? ""} ${error.message ?? ""}`);
+}
+function accountIDs(config, integrationID) {
+    const ids = config?.integrations && Object.hasOwn(config.integrations, integrationID)
+        ? config.integrations[integrationID] : undefined;
+    return Array.isArray(ids) ? [...new Set(ids.filter(id => typeof id === "string" && id.length > 0))] : [];
+}
+function nativeAccount(c) {
+    return c?.type === "credential" && ["oauth", "key"].includes(c.method);
+}
+function accountKey(integrationID, c) {
+    return JSON.stringify([integrationID, c.id]);
+}
+function accountIdentityKey(integrationID, c) {
+    const identity = c.experimental?.identity;
+    return typeof identity === "string" && identity ? JSON.stringify([integrationID, "identity", identity]) : undefined;
+}
+function coolAccount(integrationID, c, until) {
+    accountCooldowns.set(accountKey(integrationID, c), until);
+    const identity = accountIdentityKey(integrationID, c);
+    if (identity) accountCooldowns.set(identity, until);
+}
+function isCooling(integrationID, c, now) {
+    return (accountCooldowns.get(accountKey(integrationID, c)) ?? 0) > now ||
+        (accountCooldowns.get(accountIdentityKey(integrationID, c)) ?? 0) > now;
+}
+// Paginate without directory/project filtering. Fail closed if the service does
+// not return a complete readable listing. This is a conservative check, not an
+// atomic lock on other clients or a guarantee against external activity.
+async function noOtherBusySessions(context, sessionID) {
+    if (!context.session.list) return false;
+    let cursor;
+    const seen = new Set();
+    let foundSelf = false;
+    for (let page = 0; page < 50; page++) {
+        const response = await context.session.list({ limit: 100, ...(cursor ? { cursor } : {}) });
+        if (!Array.isArray(response?.data) || !response.cursor) return false;
+        for (const session of response.data) {
+            if (session?.id === sessionID) { foundSelf = true; continue; }
+            if (!session?.id || !session.time) return false;
+            const { busy, idle } = session.time;
+            if (busy != null && (!Number.isFinite(busy) || !Number.isFinite(idle) || busy >= idle)) return false;
+        }
+        cursor = response.cursor.next;
+        if (cursor == null) return foundSelf;
+        if (typeof cursor !== "string" || seen.has(cursor)) return false;
+        seen.add(cursor);
+    }
+    return false;
+}
+async function rotateAccount(context, config, sessionID, model, error, observed) {
+    if (config?.enabled !== true || !model || !isQuotaError(error) || rotationInProgress)
+        return false;
+    if (!context.provider?.get || !context.integration?.get || !context.integration?.connection?.active || !context.credential?.activate)
+        return false;
+    rotationInProgress = true;
+    try {
+        const provider = (await context.provider.get({providerID:model.providerID}))?.data;
+        const integrationID = provider?.integrationID;
+        if (typeof integrationID !== "string") return false;
+        const ids = accountIDs(config, integrationID);
+        if (ids.length < 2) return false;
+        const active = await context.integration.connection.active(integrationID);
+        if (!nativeAccount(active) || !ids.includes(active.id)) return false;
+        // A step from a different account may have failed after a manual switch.
+        // Do not attribute its quota to the newly selected account.
+        if (observed && sameIdentity(observed.model, model) && observed.credentialID !== active.id) return false;
+        const info = (await context.integration.get({integrationID}))?.data;
+        if (!Array.isArray(info?.connections)) return false;
+        const now = Date.now();
+        for (const [k,v] of accountCooldowns) if (v <= now) accountCooldowns.delete(k);
+        const cooldown = Number.isFinite(config.cooldownMs) ? Math.max(60000, config.cooldownMs) : 1800000;
+        coolAccount(integrationID, active, now + cooldown);
+        const next = ids.map(id => info.connections.find(c => c.id === id))
+            .find(c => nativeAccount(c) && c.id !== active.id && c.method === active.method &&
+                !c.status && !isCooling(integrationID, c, now));
+        if (!next || !(await noOtherBusySessions(context, sessionID))) return false;
+        // Check the active connection again immediately before switching.
+        const latest = await context.integration.connection.active(integrationID);
+        if (latest?.id !== active.id || latest?.type !== "credential") return false;
+        await context.credential.activate({credentialID: next.id});
+        const confirmed = await context.integration.connection.active(integrationID);
+        return confirmed?.type === "credential" && confirmed.id === next.id;
+    } catch {
+        // Missing API/connection, concurrent activity or failed activation:
+        // return to the existing model fallback rather than handling secrets.
+        return false;
+    } finally {
+        rotationInProgress = false;
+    }
+}
+
 function effectiveCooldown(cooldownMs) {
     return Math.max(1000, cooldownMs ?? 60000);
 }
@@ -86,12 +189,13 @@ export default {
         const fallbacks = mode === "wait" ? [] : (config.fallbackModels ?? [])
             .filter((model) => typeof model?.providerID === "string" && typeof model?.modelID === "string")
             .map(toModelRef);
-        if (mode !== "wait" && fallbacks.length === 0 && otherModels !== "wait")
+        if (mode !== "wait" && fallbacks.length === 0 && otherModels !== "wait" && config.accountRotation?.enabled !== true)
             return;
         const handles = (model) => mode === "wait" || otherModels === "wait" || (otherModels === "fallback" && model !== undefined && fallbacks.length > 0) || fallbacks.some((candidate) => sameIdentity(candidate, model));
         const cooldownMs = effectiveCooldown(config.cooldownMs);
         const resumeTimers = new Map();
         const streaks = new Map();
+        const observedAccounts = new Map();
         const cancelResume = (sessionID) => {
             const previous = resumeTimers.get(sessionID);
             if (previous) {
@@ -142,7 +246,7 @@ export default {
         };
         // `failed` just failed with a retryable error: select the model for the
         // next try and say when it is due.
-        const decide = async (sessionID, failed) => {
+        const decide = async (sessionID, failed, error) => {
             let streak = streaks.get(sessionID);
             let position = streak?.chain.findIndex((model) => sameIdentity(model, failed)) ?? -1;
             if (!streak || (failed !== undefined && position < 0)) {
@@ -152,6 +256,11 @@ export default {
                 streaks.set(sessionID, streak);
                 position = 0;
             }
+            if (await rotateAccount(context, config.accountRotation, sessionID, failed, error, observedAccounts.get(sessionID))) {
+                observedAccounts.delete(sessionID);
+                return { retry: true, delay: SWITCH_DELAY_MS };
+            }
+            if (!handles(failed)) return undefined;
             let next;
             let delay = SWITCH_DELAY_MS;
             // Do not get stuck on an unavailable model or outdated variant.
@@ -186,14 +295,16 @@ export default {
             cancelResume(event.sessionID);
             const streak = streaks.get(event.sessionID);
             streaks.delete(event.sessionID);
+            observedAccounts.delete(event.sessionID);
             if (streak)
                 await restoreModel(event.sessionID, streak);
         });
         const retryRegistration = await context.session.hook("retry", async (event) => {
-            if (!isRetryableError(event.error) || !handles(event.model))
+            if ((!isRetryableError(event.error) && !isQuotaError(event.error)) || (!handles(event.model) && config.accountRotation?.enabled !== true))
                 return;
             cancelResume(event.sessionID);
-            event.decision = await decide(event.sessionID, event.model);
+            const decision = await decide(event.sessionID, event.model, event.error);
+            if (decision) event.decision = decision;
         });
         // OpenCode has its own ceiling on retries and fails the turn once it is
         // reached, even when this plugin asked for another try. Such a turn is
@@ -203,7 +314,13 @@ export default {
             const sessionID = event.data?.sessionID;
             if (typeof sessionID !== "string")
                 return;
+            if (event.type === "session.step.started") {
+                if (typeof event.data.credentialID === "string") observedAccounts.set(sessionID, {model:event.data.model, credentialID:event.data.credentialID});
+                else observedAccounts.delete(sessionID);
+                return;
+            }
             if (event.type === "session.deleted") {
+                observedAccounts.delete(sessionID);
                 cancelResume(sessionID);
                 streaks.delete(sessionID);
                 return;
@@ -214,10 +331,10 @@ export default {
             if (!streak || !isRetryableError(event.data?.error))
                 return;
             const failed = (await currentModel(sessionID)) ?? streak.selected ?? streak.original;
-            if (!handles(failed))
+            if (!handles(failed) && config.accountRotation?.enabled !== true)
                 return;
-            const decision = await decide(sessionID, failed);
-            if (decision.retry)
+            const decision = await decide(sessionID, failed, event.data.error);
+            if (decision?.retry)
                 scheduleResume(sessionID, decision.delay);
         };
         const watch = async (events) => {
@@ -244,6 +361,7 @@ export default {
                 clearTimeout(timer);
             resumeTimers.clear();
             streaks.clear();
+            observedAccounts.clear();
         };
     },
 };
